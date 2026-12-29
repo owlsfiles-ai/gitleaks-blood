@@ -1,0 +1,1038 @@
+/// gitleaks-blood — original clean-room secret scanner, written from scratch.
+/// No upstream code copied. Scans files/directories/stdin for leaked secrets
+/// and never prints a full secret (redacted preview + SHA-256 fingerprint).
+namespace gitleaks_blood
+
+pub struct Finding { rule: str, score: u64, path: str, line: u64, column: u64, redacted: str, fingerprint: str }
+pub struct Hit { rule: str, score: u64, start: u64, end: u64 }
+pub struct Config {
+    format_json: bool, arabic: bool, max_size: u64,
+    disabled: Vec<str>, allow_paths: Vec<str>, allow_fps: Vec<str>,
+    allow_rules: Vec<str>, baseline_fps: Vec<str>,
+}
+pub struct Stats { scanned: u64, skipped: u64, suppressed: u64, errors: Vec<str> }
+
+pub fn default_config() -> Config {
+    Config { format_json: false, arabic: false, max_size: 5242880,
+        disabled: [], allow_paths: [], allow_fps: [], allow_rules: [], baseline_fps: [] }
+}
+
+pub fn severity(score: u64, arabic: bool) -> str {
+    if arabic {
+        if score >= 90 { "حرجة" } else if score >= 75 { "عالية" } else if score >= 50 { "متوسطة" } else { "منخفضة" }
+    } else {
+        if score >= 90 { "critical" } else if score >= 75 { "high" } else if score >= 50 { "medium" } else { "low" }
+    }
+}
+
+pub fn reason(rule: str, arabic: bool) -> str {
+    if rule == "private-key" {
+        if arabic { "المفتاح الخاص يتيح انتحال صاحبه بالكامل" } else { "private key material grants full impersonation of its owner" }
+    } else if rule == "aws-access-key" {
+        if arabic { "معرّف مفتاح AWS؛ مع سرّه تنكشف موارد السحابة" } else { "AWS access key id; pair it with its secret and cloud resources are exposed" }
+    } else if rule == "github-token" {
+        if arabic { "رمز GitHub قد يقرأ المستودعات ويكتب فيها باسم صاحبه" } else { "GitHub token can read/write repositories as its owner" }
+    } else if rule == "gitlab-token" {
+        if arabic { "رمز GitLab قد يصل إلى المشاريع وCI باسم صاحبه" } else { "GitLab token can access projects and CI as its owner" }
+    } else if rule == "slack-token" {
+        if arabic { "رمز Slack قد يقرأ رسائل مساحة العمل وينشر فيها" } else { "Slack token can read/post messages in a workspace" }
+    } else if rule == "google-api-key" {
+        if arabic { "مفتاح Google API قد يستهلك الحصة ويصل إلى الواجهات المفعّلة" } else { "Google API key can consume quota and reach enabled APIs" }
+    } else if rule == "stripe-key" {
+        if arabic { "مفتاح Stripe الحي قد يحرّك مالًا حقيقيًا" } else { "live Stripe key can move real money" }
+    } else if rule == "npm-token" {
+        if arabic { "رمز npm قد ينشر حزمًا باسم صاحبه" } else { "npm token can publish packages as its owner" }
+    } else if rule == "pypi-token" {
+        if arabic { "رمز PyPI قد ينشر حزمًا باسم صاحبه" } else { "PyPI token can publish packages as its owner" }
+    } else if rule == "jwt" {
+        if arabic { "رمز JWT قد يكون اعتماد جلسة حيًّا" } else { "JSON Web Token may be a live session credential" }
+    } else if rule == "url-credentials" {
+        if arabic { "كلمة سر مضمّنة في رابط تتسرب إلى السجلات والمحفوظات" } else { "password embedded in a URL leaks to logs and history" }
+    } else if rule == "generic-secret" {
+        if arabic { "إسناد يشبه سرًّا؛ تحقق أنه ليس اعتمادًا حقيقيًا" } else { "secret-like assignment; verify it is not a real credential" }
+    } else {
+        if arabic { "سر محتمل التسرب" } else { "possible leaked secret" }
+    }
+}
+
+pub fn is_token(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+}
+
+pub fn slice_vec(v: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = start
+    while i < end && i < v.len() { out.push(v[i].clone()); i = i + 1 }
+    out
+}
+
+pub fn find_bytes(hay: Vec<u8>, needle: Vec<u8>, from: u64) -> i64 {
+    if needle.len() == 0 || hay.len() < needle.len() { return -1 }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if hay[i + j] != needle[j] { ok = false }
+            j = j + 1
+        }
+        if ok { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn contains_str(hay: Vec<u8>, needle: str) -> bool {
+    find_bytes(hay, std.bytes.of_str(needle), 0) >= 0
+}
+
+pub fn boundary_before(b: Vec<u8>, i: u64) -> bool { i == 0 || !is_token(b[i - 1]) }
+
+pub fn lower_bytes(v: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..v.len() {
+        let c = v[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    out
+}
+
+pub fn str_of(bytes: Vec<u8>) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn placeholder(value: Vec<u8>) -> bool {
+    let v = lower_bytes(value)
+    let s = str_of(v)
+    if s == "pass" || s == "password" || s == "passwd" || s == "secret" || s == "token" || s == "user" || s == "username" {
+        return true
+    }
+    let marks: Vec<str> = ["example", "fake", "dummy", "placeholder", "changeme", "change-me", "change_me", "your_", "your-", "your ", "xxxx", "redacted", "sample", "insert", "todo", str_of([36u8, 123u8]), "{{", "process.env", "os.environ", "getenv", "environ[", "<", ">", "null", "none", "undefined", "not-a-real", "not_a_real", "replace"]
+    for m in marks {
+        if contains_str(v, m) { return true }
+    }
+    if v.len() > 0 {
+        let same = true
+        for i in 0..v.len() { if v[i] != v[0] { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+pub fn generic_value_ok(value: Vec<u8>) -> bool {
+    if value.len() == 0 { return false }
+    let first = value[0]
+    if first == 38u8 || first == 42u8 || first == 46u8 || first == 40u8 || first == 91u8 || first == 33u8 { return false }
+    for i in 0..value.len() {
+        let c = value[i]
+        if c == 40u8 || c == 91u8 || c == 123u8 { return false }
+    }
+    if value.len() < 8 || placeholder(value) { return false }
+    let has_digit = false
+    let has_alpha = false
+    let has_symbol = false
+    for i in 0..value.len() {
+        let c = value[i]
+        if c >= 48u8 && c <= 57u8 { has_digit = true }
+        else if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { has_alpha = true }
+        else { has_symbol = true }
+    }
+    let classes: u64 = 0
+    if has_digit { classes = classes + 1 }
+    if has_alpha { classes = classes + 1 }
+    if has_symbol { classes = classes + 1 }
+    classes >= 2 || value.len() >= 24
+}
+
+@overflow(wrap)
+pub fn rotr(x: u32, n: u32) -> u32 { (x >> n) | (x << (32u32 - n)) }
+
+@overflow(wrap)
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    let k: Vec<u32> = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h: Vec<u32> = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+    let msg: Vec<u8> = []
+    for i in 0..data.len() { msg.push(data[i]) }
+    let bit_len = data.len() * 8
+    msg.push(128u8)
+    while msg.len() % 64 != 56 { msg.push(0u8) }
+    let shift: u64 = 56
+    while shift >= 8 {
+        msg.push(((bit_len >> shift) & 255).to_u8())
+        shift = shift - 8
+    }
+    msg.push((bit_len & 255).to_u8())
+    let chunk_start: u64 = 0
+    while chunk_start < msg.len() {
+        let w: Vec<u32> = []
+        for i in 0..16 {
+            let o = chunk_start + i * 4
+            w.push((msg[o].to_u32() << 24u32) | (msg[o + 1].to_u32() << 16u32) | (msg[o + 2].to_u32() << 8u32) | msg[o + 3].to_u32())
+        }
+        let i: u64 = 16
+        while i < 64 {
+            let s0 = rotr(w[i - 15], 7u32) ^ rotr(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+            let s1 = rotr(w[i - 2], 17u32) ^ rotr(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+            w.push(w[i - 16] + s0 + w[i - 7] + s1)
+            i = i + 1
+        }
+        let a = h[0]
+        let b = h[1]
+        let c = h[2]
+        let d = h[3]
+        let e = h[4]
+        let f = h[5]
+        let g = h[6]
+        let hh = h[7]
+        for t in 0..64 {
+            let s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+            let ch = (e & f) ^ ((~e) & g)
+            let t1 = hh + s1 + ch + k[t] + w[t]
+            let s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0 + maj
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2
+        }
+        h[0] = h[0] + a; h[1] = h[1] + b; h[2] = h[2] + c; h[3] = h[3] + d
+        h[4] = h[4] + e; h[5] = h[5] + f; h[6] = h[6] + g; h[7] = h[7] + hh
+        chunk_start = chunk_start + 64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..8 {
+        let shift2: u32 = 28u32
+        while shift2 >= 4u32 {
+            let nib = ((h[i] >> shift2) & 15u32).to_u64()
+            out.push(digits[nib..nib + 1])
+            shift2 = shift2 - 4u32
+        }
+        let nib = (h[i] & 15u32).to_u64()
+        out.push(digits[nib..nib + 1])
+    }
+    out
+}
+
+pub fn fingerprint(rule: str, path: str, secret: Vec<u8>) -> str {
+    let data: Vec<u8> = []
+    for c in std.bytes.of_str(rule) { data.push(c) }
+    data.push(0u8)
+    for c in std.bytes.of_str(path) { data.push(c) }
+    data.push(0u8)
+    for c in secret { data.push(c) }
+    sha256_hex(data)
+}
+
+pub fn redact(secret: Vec<u8>) -> str {
+    if secret.len() <= 8 { return "********" }
+    let first = str_of([secret[0]])
+    let last = str_of([secret[secret.len() - 1]])
+    let f = if first.is_empty() { "?" } else { first }
+    let l = if last.is_empty() { "?" } else { last }
+    "$f…$l (${secret.len()} chars)"
+}
+
+pub fn prefix_hits(line: Vec<u8>, prefix: str, min_tail: u64, rule: str, score: u64, mut hits: Vec<Hit>) {
+    let needle = std.bytes.of_str(prefix)
+    let from: u64 = 0
+    while true {
+        let found = find_bytes(line, needle, from)
+        if found < 0 { return }
+        let start = found.to_u64()
+        if boundary_before(line, start) {
+            let end = start + needle.len()
+            while end < line.len() && is_token(line[end]) { end = end + 1 }
+            if end - (start + needle.len()) >= min_tail {
+                hits.push(Hit { rule: rule.clone(), score: score, start: start, end: end })
+            }
+        }
+        from = start + needle.len()
+    }
+}
+
+pub fn scan_line(line: Vec<u8>) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let pk = find_bytes(line, std.bytes.of_str("-----BEGIN "), 0)
+    if pk >= 0 {
+        let i = pk.to_u64()
+        if contains_str(slice_vec(line, i, line.len()), "PRIVATE KEY-----") {
+            let rel = find_bytes(line, std.bytes.of_str("-----"), i + 11)
+            let end = if rel >= 0 { rel.to_u64() + 5 } else { line.len() }
+            hits.push(Hit { rule: "private-key", score: 98, start: i, end: end })
+        }
+    }
+    for prefix in ["AKIA", "ASIA"] {
+        let needle = std.bytes.of_str(prefix)
+        let from: u64 = 0
+        while true {
+            let found = find_bytes(line, needle, from)
+            if found < 0 { break }
+            let s = found.to_u64()
+            let e = s + 20
+            if boundary_before(line, s) && e <= line.len() {
+                let ok = true
+                for j in s + 4..e {
+                    let c = line[j]
+                    if !((c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)) { ok = false }
+                }
+                if ok && (e == line.len() || !is_token(line[e])) {
+                    hits.push(Hit { rule: "aws-access-key", score: 90, start: s, end: e })
+                }
+            }
+            from = s + 4
+        }
+    }
+    for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        prefix_hits(line, p, 36, "github-token", 92, mut hits)
+    }
+    prefix_hits(line, "github_pat_", 40, "github-token", 92, mut hits)
+    prefix_hits(line, "glpat-", 20, "gitlab-token", 90, mut hits)
+    prefix_hits(line, "sk_live_", 16, "stripe-key", 95, mut hits)
+    prefix_hits(line, "rk_live_", 16, "stripe-key", 95, mut hits)
+    prefix_hits(line, "npm_", 36, "npm-token", 88, mut hits)
+    prefix_hits(line, "pypi-", 30, "pypi-token", 88, mut hits)
+    {
+        let needle = std.bytes.of_str("AIza")
+        let from: u64 = 0
+        while true {
+            let found = find_bytes(line, needle, from)
+            if found < 0 { break }
+            let s = found.to_u64()
+            let e = s + 39
+            if boundary_before(line, s) && e <= line.len() {
+                let ok = true
+                for j in s + 4..e { if !is_token(line[j]) { ok = false } }
+                if ok { hits.push(Hit { rule: "google-api-key", score: 85, start: s, end: e }) }
+            }
+            from = s + 4
+        }
+    }
+    {
+        let needle = std.bytes.of_str("xox")
+        let from: u64 = 0
+        while true {
+            let found = find_bytes(line, needle, from)
+            if found < 0 { break }
+            let s = found.to_u64()
+            if boundary_before(line, s) && s + 5 <= line.len() {
+                let kind = line[s + 3]
+                if (kind == 98u8 || kind == 97u8 || kind == 112u8 || kind == 114u8 || kind == 115u8) && line[s + 4] == 45u8 {
+                    let end = s + 5
+                    while end < line.len() && is_token(line[end]) { end = end + 1 }
+                    if end - s >= 15 { hits.push(Hit { rule: "slack-token", score: 88, start: s, end: end }) }
+                }
+            }
+            from = s + 3
+        }
+    }
+    {
+        let needle = std.bytes.of_str("eyJ")
+        let from: u64 = 0
+        while true {
+            let found = find_bytes(line, needle, from)
+            if found < 0 { break }
+            let s = found.to_u64()
+            if boundary_before(line, s) {
+                let end = s
+                let dots: u64 = 0
+                let part_lens: Vec<u64> = [0]
+                while end < line.len() && (is_token(line[end]) || line[end] == 46u8) {
+                    if line[end] == 46u8 {
+                        dots = dots + 1
+                        part_lens.push(0)
+                    } else {
+                        part_lens[part_lens.len() - 1] = part_lens[part_lens.len() - 1] + 1
+                    }
+                    end = end + 1
+                }
+                if dots == 2 && part_lens.len() == 3 && part_lens[0] >= 8 && part_lens[1] >= 8 && part_lens[2] >= 8 {
+                    hits.push(Hit { rule: "jwt", score: 75, start: s, end: end })
+                }
+            }
+            from = s + 3
+        }
+    }
+    {
+        let needle: Vec<u8> = [58u8, 47u8, 47u8]
+        let from: u64 = 0
+        while true {
+            let found = find_bytes(line, needle, from)
+            if found < 0 { break }
+            let auth_start = found.to_u64() + 3
+            let auth_end = auth_start
+            while auth_end < line.len() {
+                let c = line[auth_end]
+                if c == 47u8 || c == 32u8 || c == 9u8 || c == 34u8 || c == 39u8 { break }
+                auth_end = auth_end + 1
+            }
+            let at: i64 = -1
+            let j = auth_start
+            while j < auth_end {
+                if line[j] == 64u8 { at = j.to_i64() }
+                j = j + 1
+            }
+            if at >= 0 {
+                let colon = find_bytes(slice_vec(line, auth_start, at.to_u64()), std.bytes.of_str(":"), 0)
+                if colon >= 0 {
+                    let pass_start = auth_start + colon.to_u64() + 1
+                    let pass = slice_vec(line, pass_start, at.to_u64())
+                    if pass.len() >= 4 && !placeholder(pass) {
+                        hits.push(Hit { rule: "url-credentials", score: 85, start: pass_start, end: at.to_u64() })
+                    }
+                }
+            }
+            from = auth_start
+        }
+    }
+    {
+        let lower = lower_bytes(line)
+        let keys = ["password", "passwd", "pwd", "secret", "api_key", "apikey", "api-key", "access_token", "auth_token", "private_key", "client_secret", "token"]
+        for key in keys {
+            let needle = std.bytes.of_str(key)
+            let from: u64 = 0
+            while true {
+                let found = find_bytes(lower, needle, from)
+                if found < 0 { break }
+                let ks = found.to_u64()
+                let after = ks + needle.len()
+                let left_ok = ks == 0 || !((line[ks - 1] >= 48u8 && line[ks - 1] <= 57u8) || (line[ks - 1] >= 65u8 && line[ks - 1] <= 90u8) || (line[ks - 1] >= 97u8 && line[ks - 1] <= 122u8) || line[ks - 1] == 95u8)
+                if left_ok {
+                    let i = after
+                    while i < line.len() && (line[i] == 34u8 || line[i] == 39u8 || line[i] == 32u8 || line[i] == 9u8) { i = i + 1 }
+                    if i < line.len() && (line[i] == 58u8 || line[i] == 61u8) {
+                        i = i + 1
+                        while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) { i = i + 1 }
+                        if i < line.len() && (line[i] == 34u8 || line[i] == 39u8) { i = i + 1 }
+                        let vs = i
+                        while i < line.len() {
+                            let c = line[i]
+                            if c == 34u8 || c == 39u8 || c == 32u8 || c == 9u8 || c == 13u8 || c == 44u8 || c == 59u8 || c == 41u8 || c == 93u8 || c == 125u8 { break }
+                            i = i + 1
+                        }
+                        if generic_value_ok(slice_vec(line, vs, i)) {
+                            hits.push(Hit { rule: "generic-secret", score: 60, start: vs, end: i })
+                        }
+                    }
+                }
+                from = after
+            }
+        }
+    }
+    let sorted: Vec<Hit> = []
+    for h in hits {
+        let inserted: Vec<Hit> = []
+        let placed = false
+        for o in sorted {
+            if !placed && (h.start < o.start || (h.start == o.start && (h.score > o.score || (h.score == o.score && h.end > o.end)))) {
+                inserted.push(Hit { rule: h.rule.clone(), score: h.score, start: h.start, end: h.end })
+                placed = true
+            }
+            inserted.push(Hit { rule: o.rule.clone(), score: o.score, start: o.start, end: o.end })
+        }
+        if !placed { inserted.push(Hit { rule: h.rule.clone(), score: h.score, start: h.start, end: h.end }) }
+        sorted = inserted
+    }
+    let out: Vec<Hit> = []
+    for h in sorted {
+        let covered = false
+        for o in out { if h.start >= o.start && h.end <= o.end { covered = true } }
+        if !covered { out.push(Hit { rule: h.rule.clone(), score: h.score, start: h.start, end: h.end }) }
+    }
+    out
+}
+
+pub fn scan_text(path: str, bytes: Vec<u8>, cfg: Config, mut findings: Vec<Finding>, mut stats: Stats) {
+    let line_no: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 10u8 {
+            let line_end = if i > start && bytes[i - 1] == 13u8 { i - 1 } else { i }
+            let line = slice_vec(bytes, start, line_end)
+            for hit in scan_line(line) {
+                if !cfg.disabled.contains(hit.rule) {
+                    let secret = slice_vec(line, hit.start, hit.end)
+                    let fp = fingerprint(hit.rule, path, secret)
+                    let suppressed = cfg.allow_fps.contains(fp) || cfg.baseline_fps.contains(fp) || cfg.allow_rules.contains(hit.rule)
+                    if !suppressed {
+                        for p in cfg.allow_paths { if path.contains(p) { suppressed = true } }
+                    }
+                    if suppressed {
+                        stats.suppressed = stats.suppressed + 1
+                    } else {
+                        findings.push(Finding { rule: hit.rule.clone(), score: hit.score, path: path.clone(), line: line_no, column: hit.start + 1, redacted: redact(secret), fingerprint: fp.clone() })
+                    }
+                }
+            }
+            line_no = line_no + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn lower_str(s: str) -> str { str_of(lower_bytes(std.bytes.of_str(s))) }
+
+pub fn load_allowlist(text: str, mut cfg: Config) {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("fp:") {
+            cfg.allow_fps.push(lower_str(line[3..line.len()].trim()))
+        } else if line.starts_with("path:") {
+            cfg.allow_paths.push(line[5..line.len()].trim())
+        } else if line.starts_with("rule:") {
+            cfg.allow_rules.push(line[5..line.len()].trim())
+        } else if is_hex64(line) {
+            cfg.allow_fps.push(lower_str(line))
+        }
+    }
+}
+
+pub fn load_baseline(text: str, mut cfg: Config) {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if is_hex64(line) { cfg.baseline_fps.push(lower_str(line)) }
+    }
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    while true {
+        let found = find_bytes(bytes, std.bytes.of_str("\"fingerprint\""), from)
+        if found < 0 { break }
+        let i = found.to_u64() + 13
+        let q1 = find_bytes(bytes, std.bytes.of_str("\""), i)
+        if q1 < 0 { break }
+        let q2 = find_bytes(bytes, std.bytes.of_str("\""), q1.to_u64() + 1)
+        if q2 < 0 { break }
+        let v = text[q1.to_u64() + 1..q2.to_u64()]
+        if is_hex64(v) { cfg.baseline_fps.push(lower_str(v)) }
+        from = q2.to_u64()
+    }
+}
+
+pub fn load_config(text: str, mut cfg: Config) -> str {
+    let n: u64 = 0
+    for raw in text.lines() {
+        n = n + 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = find_bytes(std.bytes.of_str(line), std.bytes.of_str("="), 0)
+        if eq < 0 { return "config line $n: expected key=value" }
+        let key = line[0..eq.to_u64()].trim()
+        let value = line[eq.to_u64() + 1..line.len()].trim()
+        if key == "max_size" {
+            let parsed = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => return "config line $n: max_size must be a number",
+                std.Overflow { .. } => return "config line $n: max_size must be a number",
+            }
+            cfg.max_size = parsed
+        } else if key == "format" {
+            if value == "json" { cfg.format_json = true }
+            else if value == "text" { cfg.format_json = false }
+            else { return "config line $n: format must be text|json" }
+        } else if key == "lang" {
+            if value == "ar" { cfg.arabic = true }
+            else if value == "en" { cfg.arabic = false }
+            else { return "config line $n: lang must be en|ar" }
+        } else if key == "disable" {
+            for r in value.split(",") { cfg.disabled.push(r.trim()) }
+        } else if key == "allow_path" {
+            cfg.allow_paths.push(value)
+        } else {
+            return "config line $n: unknown key '$key'"
+        }
+    }
+    ""
+}
+
+pub fn scan_bytes(path: str, bytes: Vec<u8>, cfg: Config, mut findings: Vec<Finding>, mut stats: Stats) {
+    if bytes.len() > cfg.max_size {
+        stats.skipped = stats.skipped + 1
+        return
+    }
+    let limit = if bytes.len() < 8192 { bytes.len() } else { 8192 }
+    for i in 0..limit {
+        if bytes[i] == 0u8 {
+            stats.skipped = stats.skipped + 1
+            return
+        }
+    }
+    stats.scanned = stats.scanned + 1
+    scan_text(path, bytes, cfg, mut findings, mut stats)
+}
+
+pub fn scan_file(path: str, cfg: Config, mut findings: Vec<Finding>, mut stats: Stats) needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            stats.errors.push("$path: cannot read file")
+            return
+        }
+    }
+    scan_bytes(path, bytes, cfg, mut findings, mut stats)
+}
+
+pub fn slice_strs(v: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end && i < v.len() { out.push(v[i].clone()); i = i + 1 }
+    out
+}
+
+pub fn walk(root: str, cfg: Config, mut findings: Vec<Finding>, mut stats: Stats) needs { std.sys.Fs } {
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack[stack.len() - 1].clone()
+        stack = slice_strs(stack, 0, stack.len() - 1)
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => {
+                stats.errors.push("$dir: cannot list directory")
+                continue
+            }
+        }
+        let names: Vec<str> = []
+        for e in entries { names.push(e.name.clone()) }
+        names.sort()
+        let dirs: Vec<str> = []
+        for name in names {
+            let child = if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+            let st = try { std.sys.Fs.stat(child)? } catch {
+                std.sys.IoError { .. } => {
+                    stats.errors.push("$child: cannot stat")
+                    continue
+                }
+            }
+            if st.kind == std.sys.FileKind.Symlink {
+                stats.skipped = stats.skipped + 1
+            } else if st.kind == std.sys.FileKind.Dir {
+                if name == ".git" { stats.skipped = stats.skipped + 1 } else { dirs.push(child.clone()) }
+            } else if st.kind == std.sys.FileKind.File {
+                if st.len > cfg.max_size {
+                    stats.skipped = stats.skipped + 1
+                } else {
+                    scan_file(child, cfg, mut findings, mut stats)
+                }
+            } else {
+                stats.skipped = stats.skipped + 1
+            }
+        }
+        let i = dirs.len()
+        while i > 0 {
+            i = i - 1
+            stack.push(dirs[i].clone())
+        }
+    }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c < 32u8 {
+            let digits = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_str(digits[(c / 16u8).to_u64()..(c / 16u8).to_u64() + 1])
+            out.push_str(digits[(c % 16u8).to_u64()..(c % 16u8).to_u64() + 1])
+        } else {
+            out.push_byte(c)
+        }
+    }
+    str_of(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn copy_finding(f: Finding) -> Finding {
+    Finding { rule: f.rule.clone(), score: f.score, path: f.path.clone(), line: f.line, column: f.column, redacted: f.redacted.clone(), fingerprint: f.fingerprint.clone() }
+}
+
+pub fn sort_findings(findings: Vec<Finding>) -> Vec<Finding> {
+    let sorted: Vec<Finding> = []
+    for f in findings {
+        let inserted: Vec<Finding> = []
+        let placed = false
+        for o in sorted {
+            if !placed && (f.path < o.path || (f.path == o.path && (f.line < o.line || (f.line == o.line && f.column < o.column)))) {
+                inserted.push(copy_finding(f))
+                placed = true
+            }
+            inserted.push(copy_finding(o))
+        }
+        if !placed { inserted.push(copy_finding(f)) }
+        sorted = inserted
+    }
+    sorted
+}
+
+pub fn report_json(findings: Vec<Finding>, stats: Stats, arabic: bool) -> str {
+    let s = "{\n  \"tool\": \"gitleaks-blood\",\n  \"version\": \"0.1.0\",\n  \"findings\": ["
+    let first = true
+    for f in findings {
+        if !first { s.push(",") }
+        first = false
+        let sev = severity(f.score, arabic)
+        let rsn = json_escape(reason(f.rule, arabic))
+        let p = json_escape(f.path)
+        let r = json_escape(f.redacted)
+        s.push("\n    {\"rule\": \"${f.rule}\", \"severity\": \"$sev\", \"score\": ${f.score}, \"reason\": \"$rsn\", \"path\": \"$p\", \"line\": ${f.line}, \"column\": ${f.column}, \"redacted\": \"$r\", \"fingerprint\": \"${f.fingerprint}\"}")
+    }
+    if findings.len() > 0 { s.push("\n  ") }
+    s.push("],\n  \"summary\": {\"files_scanned\": ${stats.scanned}, \"files_skipped\": ${stats.skipped}, \"findings\": ${findings.len()}, \"suppressed\": ${stats.suppressed}, \"errors\": ${stats.errors.len()}}\n}\n")
+    s
+}
+
+pub fn report_text(findings: Vec<Finding>, stats: Stats, arabic: bool) -> str {
+    let s = ""
+    for f in findings {
+        let sev = severity(f.score, arabic)
+        let rsn = reason(f.rule, arabic)
+        let fp12 = f.fingerprint[0..12]
+        if arabic {
+            s.push("${f.path}:${f.line}:${f.column} [${f.rule} $sev ${f.score}/100] ${f.redacted} — $rsn (بصمة $fp12)\n")
+        } else {
+            s.push("${f.path}:${f.line}:${f.column} [${f.rule} $sev ${f.score}/100] ${f.redacted} — $rsn (fingerprint $fp12)\n")
+        }
+    }
+    if arabic {
+        s.push("فُحص ${stats.scanned} ملفًا، تُخطّي ${stats.skipped}، وُجد ${findings.len()} سرًّا محتملًا، كُتم ${stats.suppressed} بقائمة السماح/الأساس.\n")
+    } else {
+        s.push("Scanned ${stats.scanned} file(s), skipped ${stats.skipped}, ${findings.len()} finding(s), ${stats.suppressed} suppressed by allowlist/baseline.\n")
+    }
+    s
+}
+
+pub fn help_text() -> str {
+    "gitleaks-blood 0.1.0 — original clean-room secret scanner (Blood)\nفاحص أسرار أصلي مكتوب من الصفر\n\nUSAGE / الاستعمال:\n    gitleaks-blood [OPTIONS] [PATH...]\n    With no PATH, scans the current directory. Symlinks are never followed,\n    .git is skipped, binary files and files over --max-size are skipped.\n    بلا مسار يفحص المجلد الحالي. لا يتبع الروابط الرمزية أبدًا.\n\nOPTIONS:\n    --format text|json     Report format (default text)\n    --lang en|ar           Report language (default en)\n    --config FILE          key=value config (max_size, format, lang, disable, allow_path)\n    --allowlist FILE       Lines: fp:<sha256> | path:<substring> | rule:<id> | <sha256>\n    --baseline FILE        Previous JSON report (or fingerprint lines) to suppress\n    --write-baseline FILE  Write current findings as a JSON baseline; exits 0\n    --max-size BYTES       Skip files larger than this (default 5242880)\n    --stdin                Also scan standard input as <stdin>\n    --version              Print version\n    -h, --help             This help\n\nEXIT CODES / أكواد الخروج:\n    0  no findings        لا نتائج\n    1  findings present   توجد نتائج\n    2  usage / IO / config error (partial scan included)\n\nSecrets are never printed in full: only a redacted preview and a SHA-256\nfingerprint. لا يُطبع السر كاملًا أبدًا.\n"
+}
+
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    // Returns the file text, "" for an empty file, or a NUL sentinel on any
+    // read/UTF-8 error so callers can exit 2 instead of silently ignoring it.
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return str_of([0u8]),
+    }
+    if bytes.len() == 0 { return "" }
+    let text = str_of(bytes)
+    if text.is_empty() { return str_of([0u8]) }
+    text
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = default_config()
+    let paths: Vec<str> = []
+    let use_stdin = false
+    let write_baseline = ""
+    let config_file = ""
+    let allowlist_file = ""
+    let baseline_file = ""
+    let cli_format: i64 = -1
+    let cli_arabic: i64 = -1
+    let cli_max: u64 = 0
+    let cli_max_set = false
+    let only_paths = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if only_paths || !a.starts_with("-") || a == "-" {
+            paths.push(a.clone())
+            i = i + 1
+            continue
+        }
+        let eq = find_bytes(std.bytes.of_str(a), std.bytes.of_str("="), 0)
+        let flag = if eq >= 0 { a[0..eq.to_u64()] } else { a }
+        let inline_val = if eq >= 0 { a[eq.to_u64() + 1..a.len()] } else { "" }
+        let has_inline = eq >= 0
+        if flag == "-h" || flag == "--help" {
+            let _ = try { std.sys.Stdio.write_out(help_text())? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        } else if flag == "--version" {
+            let _ = try { std.sys.Stdio.write_out("gitleaks-blood 0.1.0\n")? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        } else if flag == "--" {
+            only_paths = true
+        } else if flag == "--stdin" {
+            use_stdin = true
+        } else if flag == "--format" || flag == "--lang" || flag == "--max-size" || flag == "--config" || flag == "--allowlist" || flag == "--baseline" || flag == "--write-baseline" {
+            let value = inline_val.clone()
+            if !has_inline {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("error: $flag needs a value")
+                    return 2u8
+                }
+                i = i + 1
+                value = args[i].clone()
+            }
+            if flag == "--format" {
+                if value == "json" { cli_format = 1 }
+                else if value == "text" { cli_format = 0 }
+                else {
+                    std.sys.Stdio.eprintln("error: --format must be text|json, got '$value'")
+                    return 2u8
+                }
+            } else if flag == "--lang" {
+                if value == "ar" { cli_arabic = 1 }
+                else if value == "en" { cli_arabic = 0 }
+                else {
+                    std.sys.Stdio.eprintln("error: --lang must be en|ar, got '$value'")
+                    return 2u8
+                }
+            } else if flag == "--max-size" {
+                let parsed = try { std.num.parse_u64(value)? } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("error: --max-size must be a number, got '$value'")
+                        return 2u8
+                    }
+                    std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("error: --max-size must be a number, got '$value'")
+                        return 2u8
+                    }
+                }
+                cli_max = parsed
+                cli_max_set = true
+            } else if flag == "--config" {
+                config_file = value.clone()
+            } else if flag == "--allowlist" {
+                allowlist_file = value.clone()
+            } else if flag == "--baseline" {
+                baseline_file = value.clone()
+            } else {
+                write_baseline = value.clone()
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: unknown option '$flag' (try --help)")
+            return 2u8
+        }
+        i = i + 1
+    }
+
+    if !config_file.is_empty() {
+        let exists = try { std.sys.Fs.exists(config_file)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Stdio.eprintln("error: cannot read config $config_file")
+            return 2u8
+        }
+        let config_text = read_text_or_empty(config_file)
+        if config_text.len() == 1 && config_text.byte(0) == 0u8 {
+            std.sys.Stdio.eprintln("error: cannot read config $config_file")
+            return 2u8
+        }
+        let err = load_config(config_text, mut cfg)
+        if !err.is_empty() {
+            std.sys.Stdio.eprintln("error: $config_file: $err")
+            return 2u8
+        }
+    }
+    if cli_format >= 0 { cfg.format_json = cli_format == 1 }
+    if cli_arabic >= 0 { cfg.arabic = cli_arabic == 1 }
+    if cli_max_set { cfg.max_size = cli_max }
+    if !allowlist_file.is_empty() {
+        let exists = try { std.sys.Fs.exists(allowlist_file)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Stdio.eprintln("error: cannot read allowlist $allowlist_file")
+            return 2u8
+        }
+        let allow_text = read_text_or_empty(allowlist_file)
+        if allow_text.len() == 1 && allow_text.byte(0) == 0u8 {
+            std.sys.Stdio.eprintln("error: cannot read allowlist $allowlist_file")
+            return 2u8
+        }
+        load_allowlist(allow_text, mut cfg)
+    }
+    if !baseline_file.is_empty() {
+        let exists = try { std.sys.Fs.exists(baseline_file)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Stdio.eprintln("error: cannot read baseline $baseline_file")
+            return 2u8
+        }
+        let baseline_text = read_text_or_empty(baseline_file)
+        if baseline_text.len() == 1 && baseline_text.byte(0) == 0u8 {
+            std.sys.Stdio.eprintln("error: cannot read baseline $baseline_file")
+            return 2u8
+        }
+        load_baseline(baseline_text, mut cfg)
+    }
+
+    let findings: Vec<Finding> = []
+    let stats = Stats { scanned: 0, skipped: 0, suppressed: 0, errors: [] }
+    if paths.len() == 0 && !use_stdin { paths.push(".") }
+    for p in paths {
+        let st = try { std.sys.Fs.stat(p)? } catch {
+            std.sys.IoError { .. } => {
+                stats.errors.push("$p: cannot stat")
+                continue
+            }
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            stats.errors.push("$p: symlink not followed")
+        } else if st.kind == std.sys.FileKind.Dir {
+            walk(p, cfg, mut findings, mut stats)
+        } else if st.kind == std.sys.FileKind.File {
+            if st.len > cfg.max_size {
+                stats.skipped = stats.skipped + 1
+            } else {
+                scan_file(p, cfg, mut findings, mut stats)
+            }
+        } else {
+            stats.skipped = stats.skipped + 1
+        }
+    }
+    if use_stdin {
+        let buf = std.bytes.Bytes.new()
+        let read_ok = true
+        while true {
+            let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+                std.sys.IoError { .. } => {
+                    read_ok = false
+                    0
+                }
+            }
+            if n == 0 { break }
+            if buf.len() > cfg.max_size { break }
+        }
+        if !read_ok {
+            stats.errors.push("<stdin>: cannot read")
+        } else if buf.len() > cfg.max_size {
+            stats.errors.push("<stdin>: exceeds --max-size")
+        } else {
+            scan_bytes("<stdin>", std.bytes.Bytes.into_vec(move buf), cfg, mut findings, mut stats)
+        }
+    }
+
+    let sorted = sort_findings(findings)
+    if !write_baseline.is_empty() {
+        let json = report_json(sorted, stats, cfg.arabic)
+        let wrote = try {
+            std.sys.Fs.write(write_baseline, std.bytes.of_str(json))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            std.sys.Stdio.eprintln("error: cannot write baseline $write_baseline")
+            return 2u8
+        }
+    }
+    let report = if cfg.format_json { report_json(sorted, stats, cfg.arabic) } else { report_text(sorted, stats, cfg.arabic) }
+    let printed = try {
+        std.sys.Stdio.write_out(report)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !printed { return 2u8 }
+    for e in stats.errors { std.sys.Stdio.eprintln("error: $e") }
+    if stats.errors.len() > 0 { return 2u8 }
+    if !write_baseline.is_empty() { return 0u8 }
+    if sorted.len() == 0 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    run(std.os.args())
+}
+
+pub fn rules_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in scan_line(std.bytes.of_str(line)) { out.push(h.rule.clone()) }
+    out
+}
+
+test "sha256 known vectors" {
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "detects each rule with fake values" {
+    let gh = "ghp_"
+    let i: u64 = 0
+    while i < 18 { gh.push("A1"); i = i + 1 }
+    assert rules_of("token = \"$gh\"").contains("github-token")
+    let aws = "AKIA"
+    let j: u64 = 0
+    while j < 8 { aws.push("Z9"); j = j + 1 }
+    assert rules_of("key=$aws").contains("aws-access-key")
+    let pk = "-----BEGIN OPENSSH PRIVATE KEY"
+    pk.push("-----")
+    assert rules_of(pk).contains("private-key")
+    let jwt = "eyJ"
+    jwt.push("aaaaaaaaaa.bbbbbbbbbb.cccccccccc")
+    assert rules_of("auth: $jwt").contains("jwt")
+    let stripe = "sk_live_"
+    let k: u64 = 0
+    while k < 12 { stripe.push("Q7"); k = k + 1 }
+    assert rules_of(stripe).contains("stripe-key")
+    let url = "postgres:"
+    url.push("/")
+    url.push("/user:Sup3rPassw0rd@db.internal/app")
+    assert rules_of(url).contains("url-credentials")
+    let assign = "password = \"Tr0ub4dor&3xtra\""
+    assert rules_of(assign).contains("generic-secret")
+}
+
+test "placeholders and prose are clean" {
+    assert rules_of("password = \"changeme\"").len() == 0
+    assert rules_of("api_key = \"your_api_key_here\"").len() == 0
+    assert rules_of("password = process.env.DB_PASS").len() == 0
+    assert rules_of("the secret ingredient is patience and time").len() == 0
+    assert rules_of("token = \"short\"").len() == 0
+}
+
+test "redaction never reveals" {
+    let r = redact(std.bytes.of_str("supersecretvalue123"))
+    assert !r.contains("supersecret")
+    assert r.contains("19 chars")
+}
+
+test "fingerprint stable and path sensitive" {
+    let a = fingerprint("jwt", "a.txt", std.bytes.of_str("x"))
+    let b = fingerprint("jwt", "a.txt", std.bytes.of_str("x"))
+    let c = fingerprint("jwt", "b.txt", std.bytes.of_str("x"))
+    assert a == b
+    assert a != c
+    assert a.len() == 64
+}
+
+test "allowlist and baseline parsing" {
+    let cfg = default_config()
+    load_allowlist("# comment\nrule:github-token\npath:fixtures/\n", mut cfg)
+    assert cfg.allow_rules.contains("github-token")
+    assert cfg.allow_paths.contains("fixtures/")
+    let fp = fingerprint("jwt", "a.txt", std.bytes.of_str("x"))
+    load_baseline("{\"fingerprint\": \"$fp\"}", mut cfg)
+    assert cfg.baseline_fps.contains(fp)
+}
+
+test "config parsing" {
+    let cfg = default_config()
+    let err = load_config("max_size=1000\nlang=ar\ndisable=jwt,slack-token\n", mut cfg)
+    assert err.is_empty()
+    assert cfg.max_size == 1000
+    assert cfg.arabic
+    assert cfg.disabled.contains("jwt")
+    assert !load_config("bogus=1\n", mut cfg).is_empty()
+}
+
+test "json escape handles multibyte" {
+    assert json_escape("a…b\"c") == "a…b\\\"c"
+    assert json_escape("سطر\nجديد").contains("\\n")
+}
